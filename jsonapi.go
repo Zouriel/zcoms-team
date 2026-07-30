@@ -103,9 +103,16 @@ func dateOnly(s string) string {
 // document; errors stay as Go errors so the socket layer reports them normally.
 func handleJSON(s *store.Store, a []string) (string, error) {
 	if len(a) == 0 {
-		return "", fmt.Errorf("usage: json <overview|delegators|standups|staff|tasks|runs|audit> …")
+		return "", fmt.Errorf("usage: json <digest|overview|delegators|standups|staff|tasks|runs|audit> …")
 	}
 	switch a[0] {
+	case "digest":
+		// The console's live-update poll. Kept tiny on purpose.
+		v, err := s.Digest()
+		if err != nil {
+			return "", err
+		}
+		return marshal(map[string]string{"version": v})
 	case "overview":
 		return jsonOverview(s)
 	case "delegators":
@@ -139,7 +146,7 @@ func handleJSON(s *store.Store, a []string) (string, error) {
 		}
 		return marshal(out)
 	default:
-		return "", fmt.Errorf("usage: json <overview|delegators|standups|staff|tasks|runs|audit> …")
+		return "", fmt.Errorf("usage: json <digest|overview|delegators|standups|staff|tasks|runs|audit> …")
 	}
 }
 
@@ -317,7 +324,7 @@ func marshal(v any) (string, error) {
 // jsonListHint is used by the human help text to point at the machine surface.
 func jsonListHint() string {
 	return strings.Join([]string{
-		"  json overview | json delegators | json standups [delegator]",
+		"  json digest | json overview | json delegators | json standups [delegator]",
 		"  json staff <delegator> | json tasks <delegator> [limit]",
 		"  json runs <standup> [limit] | json audit [n]",
 	}, "\n")

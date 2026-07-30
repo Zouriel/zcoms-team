@@ -4,6 +4,7 @@ package store
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -104,6 +105,34 @@ func (s *Store) Audit(actor, action, entityType, entityID string, details any) {
 		`INSERT INTO audit_logs(id, actor, action, entity_type, entity_id, details_json, created_at) VALUES(?,?,?,?,?,?,?)`,
 		NewID(), actor, action, entityType, entityID, dj, now(),
 	)
+}
+
+// Digest returns a short token that changes whenever any team data changes. It
+// is deliberately cheap (counts plus the newest timestamp per table, all indexed
+// or trivial aggregates) because the console polls it on a short interval to
+// drive live updates, rather than refetching every table to look for a change.
+//
+// Every mutation path bumps an updated_at, so a stale digest means nothing moved
+// — including changes made from Telegram or the CLI, not just the console.
+func (s *Store) Digest() (string, error) {
+	queries := []string{
+		`SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM delegator_agents`,
+		`SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM standup_agents`,
+		`SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM staff_members`,
+		`SELECT COUNT(*), COALESCE(MAX(updated_at),'') FROM task_pool`,
+		`SELECT COUNT(*), COALESCE(MAX(COALESCE(completed_at,started_at)),'') FROM standup_runs`,
+		`SELECT COUNT(*), COALESCE(MAX(created_at),'') FROM audit_logs`,
+	}
+	h := sha256.New()
+	for _, q := range queries {
+		var n int
+		var newest string
+		if err := s.db.QueryRow(q).Scan(&n, &newest); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%d:%s|", n, newest)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }
 
 // --- delegators --------------------------------------------------------------

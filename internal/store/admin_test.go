@@ -153,3 +153,49 @@ func TestSetDelegatorGitHub(t *testing.T) {
 		t.Fatalf("unlink not applied: %+v", d)
 	}
 }
+
+// The console polls Digest to decide whether to refetch, so it must move on every
+// kind of mutation and stay put when nothing happens.
+func TestDigestTracksChanges(t *testing.T) {
+	s := newTestStore(t)
+	seen := map[string]string{}
+	mustChange := func(label string) {
+		t.Helper()
+		got, err := s.Digest()
+		if err != nil {
+			t.Fatalf("%s: digest: %v", label, err)
+		}
+		for prev, when := range seen {
+			if got == prev {
+				t.Fatalf("%s: digest unchanged since %s (%s)", label, when, got)
+			}
+		}
+		seen[got] = label
+	}
+	mustChange("empty")
+	d, _ := s.CreateDelegator("hems", "org", 1, "@admin")
+	mustChange("delegator created")
+	s.AddStaff(d.ID, "@alice", "alice", "staff", 5, "@admin")
+	mustChange("staff added")
+	task, _ := s.AddTask(d.ID, "Ship it", PriorityHigh, "@admin")
+	mustChange("task added")
+	s.SetTaskStatus(task.ID, StatusBlocked, "@admin")
+	mustChange("task status changed")
+	su, _ := s.CreateStandup("hems-daily", d.ID, "-100", "09:00", "UTC", "@admin")
+	mustChange("standup created")
+	s.UpdateStandup("hems-daily", "time", "07:00", "@admin")
+	mustChange("standup edited")
+	s.DeleteStandup("hems-daily", "@admin")
+	mustChange("standup paused")
+	s.CreateStandupRun(su.ID, "2026-07-30")
+	mustChange("run started")
+
+	// A read must not move it, or the console would refetch forever.
+	before, _ := s.Digest()
+	_, _ = s.ListTasks(d.ID, 10)
+	_, _ = s.ListStaff(d.ID)
+	after, _ := s.Digest()
+	if before != after {
+		t.Fatalf("reads moved the digest: %s -> %s", before, after)
+	}
+}
