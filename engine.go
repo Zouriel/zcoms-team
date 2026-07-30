@@ -15,8 +15,14 @@ import (
 // whether the conversation continues (so the bridge keeps routing the actor's
 // next message here), and any error.
 type Engine struct {
-	s        *store.Store
-	mainUser string // the zcoms owner — treated as admin everywhere
+	s *store.Store
+
+	// mainUser is the zcoms owner, treated as admin everywhere. It is resolved
+	// from the agent tier, which may be down when this process starts, so it is
+	// guarded and refreshable rather than fixed at construction. Serve goroutines
+	// read it on every command.
+	ownerMu  sync.RWMutex
+	mainUser string
 
 	mu     sync.Mutex
 	convos map[string]*conv // keyed by actor (@username)
@@ -48,9 +54,31 @@ func normUser(u string) string {
 	return u
 }
 
+// SetMainUser records the resolved owner handle. Safe to call while the socket is
+// serving: main retries the agent lookup in the background when the agent tier is
+// not up yet at startup.
+func (e *Engine) SetMainUser(u string) {
+	e.ownerMu.Lock()
+	e.mainUser = normUser(u)
+	e.ownerMu.Unlock()
+}
+
+// MainUser returns the resolved owner handle, empty if it is still unknown.
+func (e *Engine) MainUser() string {
+	e.ownerMu.RLock()
+	defer e.ownerMu.RUnlock()
+	return e.mainUser
+}
+
 func (e *Engine) isOwner(actor string) bool {
 	a := normUser(actor)
-	return a == e.mainUser || a == "@owner"
+	// "@owner" is the local-socket actor: a caller that already reached
+	// team.sock is this Unix user, so it is the owner by construction.
+	if a == "@owner" {
+		return true
+	}
+	owner := e.MainUser()
+	return owner != "" && a == owner
 }
 
 func (e *Engine) Handle(actor, text string) (reply string, cont bool, err error) {

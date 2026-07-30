@@ -30,6 +30,8 @@ func handleCommand(s *store.Store, actor, text string) (string, error) {
 		return handleTask(s, actor, f[1:])
 	case "audit":
 		return handleAudit(s, f[1:])
+	case "json":
+		return handleJSON(s, f[1:])
 	default:
 		return "", fmt.Errorf("unknown command %q (try: help)", f[0])
 	}
@@ -89,6 +91,25 @@ func handleDelegator(s *store.Store, actor string, a []string) (string, error) {
 			}
 		}
 		return b.String(), nil
+	case "edit":
+		// delegator edit <name> <github_owner> <project#>  |  delegator edit <name> local
+		if len(a) == 3 && (strings.EqualFold(a[2], "local") || a[2] == "-") {
+			if err := s.SetDelegatorGitHub(a[1], "", 0, actor); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("✅ Delegator %q is now local-only.", a[1]), nil
+		}
+		if len(a) != 4 {
+			return "", fmt.Errorf("usage: delegator edit <name> <github_owner> <project_number> | delegator edit <name> local")
+		}
+		num, err := strconv.Atoi(a[3])
+		if err != nil {
+			return "", fmt.Errorf("project number must be an integer")
+		}
+		if err := s.SetDelegatorGitHub(a[1], a[2], num, actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("✅ Delegator %q now tracks GitHub %s/#%d.", a[1], a[2], num), nil
 	case "delete":
 		if len(a) != 2 {
 			return "", fmt.Errorf("usage: delegator delete <name>")
@@ -98,7 +119,7 @@ func handleDelegator(s *store.Store, actor string, a []string) (string, error) {
 		}
 		return fmt.Sprintf("🗑️ Delegator %q deleted.", a[1]), nil
 	default:
-		return "", fmt.Errorf("usage: delegator <create|list|delete>")
+		return "", fmt.Errorf("usage: delegator <create|list|edit|delete>")
 	}
 }
 
@@ -130,7 +151,9 @@ func handleStandup(s *store.Store, actor string, a []string) (string, error) {
 			}
 			delID = del.ID
 		}
-		sus, err := s.ListStandups(delID)
+		// Paused standups are listed too, marked. Hiding them made a disabled
+		// standup look deleted when it is still there with all its history.
+		sus, err := s.ListAllStandups(delID)
 		if err != nil {
 			return "", err
 		}
@@ -140,21 +163,46 @@ func handleStandup(s *store.Store, actor string, a []string) (string, error) {
 		var b strings.Builder
 		b.WriteString("Standups:\n")
 		for _, su := range sus {
-			fmt.Fprintf(&b, "  %s → %s %s (%s)\n", su.Name, su.TelegramGroup, su.ScheduleTime, su.Timezone)
+			paused := ""
+			if !su.Enabled {
+				paused = "  (paused)"
+			}
+			fmt.Fprintf(&b, "  %s → %s %s (%s)%s\n", su.Name, su.TelegramGroup, su.ScheduleTime, su.Timezone, paused)
 		}
 		return b.String(), nil
-	case "delete":
+	case "delete", "disable":
 		if len(a) != 2 {
-			return "", fmt.Errorf("usage: standup delete <name>")
+			return "", fmt.Errorf("usage: standup %s <name>", a[0])
 		}
 		if err := s.DeleteStandup(a[1], actor); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("🗑️ Standup %q deleted.", a[1]), nil
+		return fmt.Sprintf("⏸️ Standup %q paused. Its history is kept; re-enable with: standup enable %s", a[1], a[1]), nil
+	case "enable":
+		if len(a) != 2 {
+			return "", fmt.Errorf("usage: standup enable <name>")
+		}
+		if err := s.EnableStandup(a[1], actor); err != nil {
+			return "", err
+		}
+		su, err := s.StandupByName(a[1])
+		if err != nil {
+			return fmt.Sprintf("✅ Standup %q enabled.", a[1]), nil
+		}
+		return fmt.Sprintf("✅ Standup %q enabled → %s at %s (%s).", su.Name, su.TelegramGroup, su.ScheduleTime, su.Timezone), nil
+	case "edit":
+		// standup edit <name> <time|timezone|group> <value>
+		if len(a) != 4 {
+			return "", fmt.Errorf("usage: standup edit <name> <time|timezone|group> <value>")
+		}
+		if err := s.UpdateStandup(a[1], a[2], a[3], actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("✅ Standup %q %s set to %s.", a[1], strings.ToLower(a[2]), a[3]), nil
 	case "report":
 		return handleStandupReport(s, a[1:])
 	default:
-		return "", fmt.Errorf("usage: standup <create|list|delete|report>")
+		return "", fmt.Errorf("usage: standup <create|list|enable|disable|edit|delete|report>")
 	}
 }
 
@@ -184,7 +232,9 @@ func handleStandupReport(s *store.Store, a []string) (string, error) {
 			date = time.Now().Format("2006-01-02")
 		}
 	}
-	su, err := s.StandupByName(agentName)
+	// Any-lookup, not the enabled-only one: pausing a standup must not make its
+	// past reports unreadable.
+	su, err := s.StandupByNameAny(agentName)
 	if err != nil {
 		return "", fmt.Errorf("no standup named %q", agentName)
 	}
@@ -348,8 +398,86 @@ func handleTask(s *store.Store, actor string, a []string) (string, error) {
 			fmt.Fprintf(&b, "  [%s] %s\n", t.Priority, t.Title)
 		}
 		return b.String(), nil
+	case "all":
+		ts, err := s.ListTasks(del.ID, 200)
+		if err != nil {
+			return "", err
+		}
+		if len(ts) == 0 {
+			return fmt.Sprintf("No tasks in %s.", del.Name), nil
+		}
+		handle := map[string]string{}
+		if sts, err := s.ListStaff(del.ID); err == nil {
+			for _, st := range sts {
+				handle[st.ID] = st.TelegramUsername
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Tasks in %s:\n", del.Name)
+		for _, t := range ts {
+			who := ""
+			if t.AssignedStaff != "" {
+				who = "  " + handle[t.AssignedStaff]
+			}
+			fmt.Fprintf(&b, "  [%s/%s] %s%s\n", t.Priority, t.Status, t.Title, who)
+		}
+		return b.String(), nil
+	case "status":
+		// task status <delegator> <status> <id|title…>
+		if len(a) < 4 {
+			return "", fmt.Errorf("usage: task status <delegator> <unassigned|assigned|blocked|review|done> <id|title…>")
+		}
+		if !store.ValidStatus(a[2]) {
+			return "", fmt.Errorf("status must be unassigned, assigned, blocked, review, or done")
+		}
+		t, err := s.TaskRef(del.ID, strings.Join(a[3:], " "))
+		if err != nil {
+			return "", fmt.Errorf("no task %q in %s", strings.Join(a[3:], " "), del.Name)
+		}
+		if err := s.SetTaskStatus(t.ID, a[2], actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("✅ %q is now %s.", t.Title, strings.ToLower(a[2])), nil
+	case "assign":
+		// task assign <delegator> <@telegram> <id|title…>
+		if len(a) < 4 {
+			return "", fmt.Errorf("usage: task assign <delegator> <@telegram> <id|title…>")
+		}
+		st, err := s.StaffByUser(del.ID, a[2])
+		if err != nil {
+			return "", fmt.Errorf("no staff member %s in %s", a[2], del.Name)
+		}
+		t, err := s.TaskRef(del.ID, strings.Join(a[3:], " "))
+		if err != nil {
+			return "", fmt.Errorf("no task %q in %s", strings.Join(a[3:], " "), del.Name)
+		}
+		if _, err := s.ReassignTask(t.ID, st.ID, actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("✅ %q assigned to %s.", t.Title, st.TelegramUsername), nil
+	case "unassign":
+		// task unassign <delegator> <id|title…>
+		if len(a) < 3 {
+			return "", fmt.Errorf("usage: task unassign <delegator> <id|title…>")
+		}
+		t, err := s.TaskRef(del.ID, strings.Join(a[2:], " "))
+		if err != nil {
+			return "", fmt.Errorf("no task %q in %s", strings.Join(a[2:], " "), del.Name)
+		}
+		// UnassignTask clears the assignee and the status together, but it only
+		// matches an in-flight task. A task with no assignee (or already done)
+		// falls back to a plain status reset.
+		if t.AssignedStaff != "" {
+			if _, err := s.UnassignTask(t.ID, t.AssignedStaff, actor); err == nil {
+				return fmt.Sprintf("✅ %q returned to the pool.", t.Title), nil
+			}
+		}
+		if err := s.SetTaskStatus(t.ID, store.StatusUnassigned, actor); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("✅ %q returned to the pool.", t.Title), nil
 	default:
-		return "", fmt.Errorf("usage: task <add|list> <delegator> …")
+		return "", fmt.Errorf("usage: task <add|list|all|status|assign|unassign> <delegator> …")
 	}
 }
 
@@ -357,14 +485,18 @@ func helpText() string {
 	return strings.Join([]string{
 		"zc-team commands:",
 		"  delegator create <name> [<github_owner> <project#>]",
-		"  delegator list | delegator delete <name>",
+		"  delegator list | delegator edit <name> <owner> <project#>|local | delegator delete <name>",
 		"  standup create <name> <delegator> <@group> <HH:MM> <timezone>",
-		"  standup list [delegator] | standup delete <name>",
+		"  standup list [delegator] | standup enable|disable <name>",
+		"  standup edit <name> <time|timezone|group> <value>",
 		"  staff add <delegator> <@telegram> [<github>] <role> <limit>",
 		"  staff remove|role|limit|list <delegator> …",
 		"  add task | new task | finish task | give up   (conversational)",
-		"  task add <delegator> <priority> <title…> | task list <delegator>",
+		"  task add <delegator> <priority> <title…> | task list|all <delegator>",
+		"  task status <delegator> <status> <id|title…>",
+		"  task assign <delegator> <@telegram> <id|title…> | task unassign <delegator> <id|title…>",
 		"  standup report <today|yesterday|<agent>> [date] [agent]",
 		"  audit recent [n]",
+		jsonListHint(),
 	}, "\n")
 }

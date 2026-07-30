@@ -232,6 +232,9 @@ func scanStandup(row interface{ Scan(...any) error }) (*Standup, error) {
 	return &st, nil
 }
 
+// StandupByName returns an enabled standup. Disabled ones are invisible here on
+// purpose: the scheduler and the conversational flows must never pick one up.
+// Use StandupByNameAny to reach a disabled standup for admin or history.
 func (s *Store) StandupByName(name string) (*Standup, error) {
 	row := s.db.QueryRow(`SELECT `+standupCols+` FROM standup_agents WHERE name=? AND enabled=1`, name)
 	st, err := scanStandup(row)
@@ -241,13 +244,42 @@ func (s *Store) StandupByName(name string) (*Standup, error) {
 	return st, err
 }
 
+// StandupByNameAny returns a standup whether or not it is enabled. Admin surfaces
+// (re-enable, edit) and report history need this: a disabled standup keeps its
+// runs and must stay reachable.
+func (s *Store) StandupByNameAny(name string) (*Standup, error) {
+	row := s.db.QueryRow(`SELECT `+standupCols+` FROM standup_agents WHERE name=?`, name)
+	st, err := scanStandup(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return st, err
+}
+
 // ListStandups returns enabled standups; pass "" for all delegators.
 func (s *Store) ListStandups(delegatorID string) ([]*Standup, error) {
-	q := `SELECT ` + standupCols + ` FROM standup_agents WHERE enabled=1`
+	return s.listStandups(delegatorID, true)
+}
+
+// ListAllStandups returns standups including disabled ones, so an admin surface
+// can show a paused standup and offer to re-enable it.
+func (s *Store) ListAllStandups(delegatorID string) ([]*Standup, error) {
+	return s.listStandups(delegatorID, false)
+}
+
+func (s *Store) listStandups(delegatorID string, enabledOnly bool) ([]*Standup, error) {
+	q := `SELECT ` + standupCols + ` FROM standup_agents`
 	args := []any{}
+	var where []string
+	if enabledOnly {
+		where = append(where, `enabled=1`)
+	}
 	if delegatorID != "" {
-		q += ` AND delegator_id=?`
+		where = append(where, `delegator_id=?`)
 		args = append(args, delegatorID)
+	}
+	if len(where) > 0 {
+		q += ` WHERE ` + strings.Join(where, ` AND `)
 	}
 	q += ` ORDER BY name`
 	rows, err := s.db.Query(q, args...)
@@ -266,6 +298,8 @@ func (s *Store) ListStandups(delegatorID string) ([]*Standup, error) {
 	return out, rows.Err()
 }
 
+// DeleteStandup pauses a standup. It is a soft delete: enabled drops to 0 and
+// every run stays, so EnableStandup can bring it back with its history intact.
 func (s *Store) DeleteStandup(name, actor string) error {
 	st, err := s.StandupByName(name)
 	if err != nil {
@@ -275,6 +309,91 @@ func (s *Store) DeleteStandup(name, actor string) error {
 		return err
 	}
 	s.Audit(actor, "standup_deleted", "standup", st.ID, map[string]any{"name": name})
+	return nil
+}
+
+// EnableStandup reverses DeleteStandup, putting a paused standup back on the
+// scheduler. It is the counterpart the command surface was missing: without it a
+// deleted standup could only be recovered by editing the database by hand.
+func (s *Store) EnableStandup(name, actor string) error {
+	st, err := s.StandupByNameAny(name)
+	if err != nil {
+		return err
+	}
+	if st.Enabled {
+		return fmt.Errorf("standup %q is already enabled", name)
+	}
+	if _, err := s.db.Exec(`UPDATE standup_agents SET enabled=1, updated_at=? WHERE id=?`, now(), st.ID); err != nil {
+		return err
+	}
+	s.Audit(actor, "standup_enabled", "standup", st.ID, map[string]any{"name": name})
+	return nil
+}
+
+// ValidScheduleTime reports whether t is a 24-hour "HH:MM" clock time.
+func ValidScheduleTime(t string) bool {
+	_, err := time.Parse("15:04", strings.TrimSpace(t))
+	return err == nil
+}
+
+// UpdateStandup edits one field of a standup: "time", "timezone", or "group".
+// The time and timezone are validated here rather than at the next tick, so a
+// typo fails the edit instead of silently parking the standup in UTC.
+func (s *Store) UpdateStandup(name, field, value, actor string) error {
+	st, err := s.StandupByNameAny(name)
+	if err != nil {
+		return err
+	}
+	value = strings.TrimSpace(value)
+	var col string
+	switch strings.ToLower(field) {
+	case "time", "schedule", "schedule_time":
+		if !ValidScheduleTime(value) {
+			return fmt.Errorf("time must be HH:MM in 24-hour form, got %q", value)
+		}
+		col = "schedule_time"
+	case "timezone", "tz":
+		if _, err := time.LoadLocation(value); err != nil {
+			return fmt.Errorf("unknown timezone %q", value)
+		}
+		col = "timezone"
+	case "group", "telegram_group":
+		if value == "" {
+			return fmt.Errorf("group cannot be empty")
+		}
+		col = "telegram_group"
+	default:
+		return fmt.Errorf("field must be time, timezone, or group")
+	}
+	if _, err := s.db.Exec(`UPDATE standup_agents SET `+col+`=?, updated_at=? WHERE id=?`, value, now(), st.ID); err != nil {
+		return err
+	}
+	s.Audit(actor, "standup_updated", "standup", st.ID, map[string]any{"name": name, "field": col, "value": value})
+	return nil
+}
+
+// SetDelegatorGitHub points a delegator at a GitHub Project, or clears the link
+// when owner is empty (making it local-only again). The resolved project node id
+// is dropped so the next sync re-resolves it against the new coordinates.
+func (s *Store) SetDelegatorGitHub(name, owner string, projectNumber int, actor string) error {
+	d, err := s.DelegatorByName(name)
+	if err != nil {
+		return err
+	}
+	local := strings.TrimSpace(owner) == ""
+	if !local && projectNumber <= 0 {
+		return fmt.Errorf("github project number must be positive")
+	}
+	if local {
+		projectNumber = 0
+	}
+	if _, err := s.db.Exec(
+		`UPDATE delegator_agents SET github_owner=?, github_project_number=?, github_project_id=NULL, local_only=?, updated_at=? WHERE id=?`,
+		owner, projectNumber, local, now(), d.ID,
+	); err != nil {
+		return err
+	}
+	s.Audit(actor, "delegator_updated", "delegator", d.ID, map[string]any{"name": name, "owner": owner, "project": projectNumber, "local_only": local})
 	return nil
 }
 

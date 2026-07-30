@@ -74,6 +74,29 @@ func (s *Store) RunOn(agentID, date string) (*StandupRun, error) {
 	return scanRun(row)
 }
 
+// RecentRuns returns a standup's most recent runs, newest first. A paused
+// standup keeps its runs, so this stays useful after DeleteStandup.
+func (s *Store) RecentRuns(agentID string, limit int) ([]*StandupRun, error) {
+	rows, err := s.db.Query(
+		`SELECT id,standup_agent_id,run_date,started_at,completed_at,status,COALESCE(group_report,''),COALESCE(error_message,'')
+		 FROM standup_runs WHERE standup_agent_id=? ORDER BY run_date DESC, started_at DESC LIMIT ?`,
+		agentID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*StandupRun
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func scanRun(row interface{ Scan(...any) error }) (*StandupRun, error) {
 	var r StandupRun
 	if err := row.Scan(&r.ID, &r.StandupAgentID, &r.RunDate, &r.StartedAt, &r.CompletedAt, &r.Status, &r.GroupReport, &r.ErrorMessage); err != nil {

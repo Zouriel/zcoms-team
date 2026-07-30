@@ -166,6 +166,31 @@ func (s *Store) TaskByID(id string) (*Task, error) {
 	return t, err
 }
 
+// TaskRef resolves a task within a delegator by id or by exact title (matched
+// the same normalized way AddTask dedupes). The console passes ids; the CLI and
+// Telegram surfaces are far easier to drive by title.
+func (s *Store) TaskRef(delegatorID, ref string) (*Task, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return nil, ErrNotFound
+	}
+	row := s.db.QueryRow(`SELECT `+taskCols+` FROM task_pool WHERE delegator_id=? AND id=?`, delegatorID, ref)
+	if t, err := scanTask(row); err == nil {
+		return t, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	row = s.db.QueryRow(
+		`SELECT `+taskCols+` FROM task_pool WHERE delegator_id=? AND normalized_title=? ORDER BY created_at DESC LIMIT 1`,
+		delegatorID, normalizeTitle(ref),
+	)
+	t, err := scanTask(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return t, err
+}
+
 // AssignTask claims an unassigned task for a staff member.
 func (s *Store) AssignTask(taskID, staffID, actor string) (*Task, error) {
 	res, err := s.db.Exec(
@@ -208,10 +233,71 @@ func (s *Store) UnassignTask(taskID, staffID, actor string) (*Task, error) {
 	return s.TaskByID(taskID)
 }
 
+// ValidStatus reports whether s is one of the five task statuses.
+func ValidStatus(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case StatusUnassigned, StatusAssigned, StatusBlocked, StatusReview, StatusDone:
+		return true
+	}
+	return false
+}
+
 // SetTaskStatus updates a task's status (used by standups: blocked/review/etc.).
+// It records the change in the audit log: the actor argument was previously
+// accepted and dropped, so status moves left no trace.
 func (s *Store) SetTaskStatus(taskID, status, actor string) error {
-	_, err := s.db.Exec(`UPDATE task_pool SET status=?, updated_at=? WHERE id=?`, status, now(), taskID)
-	return err
+	status = strings.ToLower(strings.TrimSpace(status))
+	if !ValidStatus(status) {
+		return fmt.Errorf("status must be unassigned, assigned, blocked, review, or done")
+	}
+	res, err := s.db.Exec(`UPDATE task_pool SET status=?, updated_at=? WHERE id=?`, status, now(), taskID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	s.Audit(actor, "task_status_changed", "task", taskID, map[string]any{"status": status})
+	return nil
+}
+
+// ReassignTask moves a task to a staff member regardless of its current status.
+// AssignTask deliberately only claims from the unassigned pool (it is the
+// race-safe path staff use to grab work); this is the owner-side override used
+// by the console to hand a task to someone else.
+func (s *Store) ReassignTask(taskID, staffID, actor string) (*Task, error) {
+	res, err := s.db.Exec(
+		`UPDATE task_pool SET status=?, assigned_staff_id=?, assigned_at=?, updated_at=? WHERE id=?`,
+		StatusAssigned, staffID, now(), now(), taskID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, ErrNotFound
+	}
+	s.Audit(actor, "task_reassigned", "task", taskID, map[string]any{"staff": staffID})
+	return s.TaskByID(taskID)
+}
+
+// ListTasks returns every task in a delegator, newest priority order first.
+// AvailableTasks only surfaces the unassigned pool; an admin view needs the
+// assigned, blocked, review and done rows too.
+func (s *Store) ListTasks(delegatorID string, limit int) ([]*Task, error) {
+	rows, err := s.db.Query(
+		`SELECT `+taskCols+` FROM task_pool
+		 WHERE delegator_id=?
+		 ORDER BY CASE status WHEN 'blocked' THEN 0 WHEN 'review' THEN 1 WHEN 'assigned' THEN 2 WHEN 'unassigned' THEN 3 ELSE 4 END,
+		          CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
+		          created_at ASC
+		 LIMIT ?`,
+		delegatorID, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return collectTasks(rows)
 }
 
 // SetTaskGithubItem records the GitHub item id for a task (Phase 3).

@@ -14,7 +14,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
+	"time"
 
 	agentclient "github.com/Zouriel/zcoms-agent/client"
 	"github.com/Zouriel/zcoms-agent/scheduler"
@@ -60,15 +63,7 @@ func main() {
 	log.Println("[team] db ready:", path)
 
 	s := store.New(d)
-	// The owner is configured in the agent tier (agent.db settings); resolve it
-	// through agent/client. Tolerate the agent being down (mainUser stays empty).
-	mainUser := ""
-	if ac, err := agentclient.New(); err == nil {
-		if v, err := ac.Command("settings get main_user", ""); err == nil {
-			mainUser = v
-		}
-	}
-	e := NewEngine(s, mainUser)
+	e := NewEngine(s, resolveMainUser())
 
 	// Comms client to the daemon (for posting standup reports to Telegram groups).
 	// Tolerate the daemon being down — reports just won't post until it's up.
@@ -88,24 +83,102 @@ func main() {
 	co.Register(sched)
 	go sched.Run(ctx)
 
-	serveCommands(e, co)
+	// The agent tier may not be up yet when this process starts (the unit only
+	// orders after the comms daemon), and the owner handle was previously read
+	// once and never retried — leaving mainUser empty for the whole lifetime of
+	// the process, so a Telegram-forwarded owner was not recognised as admin.
+	if e.MainUser() == "" {
+		go refreshMainUser(ctx, e)
+	}
+
+	serveCommands(ctx, e, co)
 }
 
-func serveCommands(e *Engine, co *Coordinator) {
-	path := teamSocketPath()
-	_ = os.Remove(path)
-	l, err := net.Listen("unix", path)
+// resolveMainUser reads the owner handle from the agent tier. Returns "" when the
+// agent is unreachable or has no main_user set.
+func resolveMainUser() string {
+	ac, err := agentclient.New()
 	if err != nil {
+		return ""
+	}
+	v, err := ac.Command("settings get main_user", "")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+// refreshMainUser retries the owner lookup until it succeeds or ctx is done.
+func refreshMainUser(ctx context.Context, e *Engine) {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if u := resolveMainUser(); u != "" {
+				e.SetMainUser(u)
+				log.Println("[team] owner resolved:", u)
+				return
+			}
+		}
+	}
+}
+
+// alreadyRunning reports whether another process is serving the socket. Without
+// this check the unconditional Remove below silently steals the socket from a
+// live instance: the systemd service keeps running but every client reaches the
+// stray process instead.
+func alreadyRunning(path string) bool {
+	c, err := net.DialTimeout("unix", path, 2*time.Second)
+	if err != nil {
+		return false // nothing listening (or a stale socket file we may replace)
+	}
+	_ = c.Close()
+	return true
+}
+
+func serveCommands(ctx context.Context, e *Engine, co *Coordinator) {
+	path := teamSocketPath()
+	if alreadyRunning(path) {
+		log.Fatalf("[team] another instance is already serving %s", path)
+	}
+	_ = os.Remove(path)
+	var l net.Listener
+	if err := withOwnerOnlyUmask(func() error {
+		var err error
+		l, err = net.Listen("unix", path)
+		return err
+	}); err != nil {
 		log.Fatalf("[team] listen %s: %v", path, err)
 	}
 	_ = os.Chmod(path, 0o600)
 	log.Println("[team] listening on", path)
+
+	// Unblock Accept on shutdown. Without this the loop below ignored ctx
+	// entirely, so SIGTERM cancelled the scheduler but never returned from
+	// Accept: systemd waited out its 90s stop timeout and then SIGKILLed the
+	// process, killing in-flight requests and leaving the socket file behind.
+	var wg sync.WaitGroup
+	go func() {
+		<-ctx.Done()
+		log.Println("[team] shutting down")
+		_ = l.Close()
+	}()
+	defer func() {
+		wg.Wait()
+		_ = os.Remove(path)
+	}()
+
 	for {
 		conn, err := l.Accept()
 		if err != nil {
 			return
 		}
+		wg.Add(1)
 		go func(c net.Conn) {
+			defer wg.Done()
 			defer c.Close()
 			defer func() {
 				if r := recover(); r != nil {
